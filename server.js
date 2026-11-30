@@ -1,29 +1,74 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
+const { gzip } = require('zlib');
+const { promisify } = require('util');
 const { WebSocketServer } = require('ws');
 const games = require('./games');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const gzipFile = promisify(gzip);
+const assets = new Map();
+
+async function loadAsset(file) {
+  const stat = await fs.promises.stat(file);
+  if (!stat.isFile()) return null;
+  const old = assets.get(file);
+  if (old && old.mtime === stat.mtimeMs && old.size === stat.size) return old.ready;
+  const type = TYPES[path.extname(file)] || 'application/octet-stream';
+  const ready = (async () => {
+    const data = await fs.promises.readFile(file);
+    const text = type.startsWith('text/');
+    return {
+      type: text ? type + '; charset=utf-8' : type,
+      etag: 'W/"' + createHash('sha256').update(data).digest('hex') + '"',
+      data,
+      compressed: text && data.length >= 512 ? await gzipFile(data) : null,
+    };
+  })();
+  const entry = { mtime: stat.mtimeMs, size: stat.size, ready };
+  assets.set(file, entry);
+  try { return await ready; }
+  catch (error) {
+    if (assets.get(file) === entry) assets.delete(file);
+    throw error;
+  }
+}
+
+function acceptsGzip(value = '') {
+  const gzip = value.split(',').map((part) => part.trim().split(';')).find(([name]) => name.toLowerCase() === 'gzip');
+  return gzip && !gzip.slice(1).some((parameter) => /^\s*q\s*=\s*0(?:\.0*)?\s*$/i.test(parameter));
+}
 
 // ---------- Phục vụ file tĩnh ----------
-const server = http.createServer((req, res) => {
-  let url = decodeURIComponent(req.url.split('?')[0]);
+const server = http.createServer(async (req, res) => {
+  let url;
+  try { url = decodeURIComponent(req.url.split('?')[0]); }
+  catch { return res.writeHead(400).end(); }
   if (url === '/') url = '/index.html';
   const file = path.join(PUBLIC, path.normalize(url));
-  if (!file.startsWith(PUBLIC)) return res.writeHead(403).end();
-  fs.readFile(file, (err, data) => {
-    if (err) return res.writeHead(404).end('Not found');
-    const type = TYPES[path.extname(file)] || 'application/octet-stream';
-    res.writeHead(200, {
-      'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type,
-      // Không cho trình duyệt hay Cloudflare giữ bản cũ, để mỗi lần sửa code là thấy ngay.
-      'Cache-Control': 'no-store',
-    });
-    res.end(data);
-  });
+  if (!file.startsWith(PUBLIC + path.sep)) return res.writeHead(403).end();
+  try {
+    const asset = await loadAsset(file);
+    if (!asset) return res.writeHead(404).end('Not found');
+    const headers = { 'Content-Type': asset.type, 'Cache-Control': 'no-cache', ETag: asset.etag };
+    if (asset.compressed) headers.Vary = 'Accept-Encoding';
+    const tags = (req.headers['if-none-match'] || '').split(',').map((tag) => tag.trim().replace(/^W\//, ''));
+    if ((req.method === 'GET' || req.method === 'HEAD') && (tags.includes('*') || tags.includes(asset.etag.slice(2)))) {
+      return res.writeHead(304, headers).end();
+    }
+    const compressed = asset.compressed && acceptsGzip(req.headers['accept-encoding']);
+    const data = compressed ? asset.compressed : asset.data;
+    if (compressed) headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = data.length;
+    res.writeHead(200, headers).end(req.method === 'HEAD' ? undefined : data);
+  } catch (error) {
+    const missing = error.code === 'ENOENT' || error.code === 'ENOTDIR';
+    res.writeHead(missing ? 404 : 500).end(missing ? 'Not found' : 'Could not load file');
+  }
 });
 
 // ---------- Phòng chơi ----------
