@@ -36,6 +36,15 @@ function escapeAttr(value) {
   return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
+function shuffledBoard() {
+  const numbers = Array.from({ length: TOTAL }, (_, i) => i + 1);
+  for (let i = numbers.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [numbers[i], numbers[j]] = [numbers[j], numbers[i]];
+  }
+  return numbers;
+}
+
 function validation(values) {
   const numbers = values.map(valueOf);
   const counts = new Map();
@@ -45,8 +54,7 @@ function validation(values) {
   return { numbers, duplicate, valid };
 }
 
-function refreshPreparation(el, state, you, t) {
-  const current = ensureDraft({ code: el.dataset.room, round: el.dataset.round });
+function refreshPreparation(el, state, you, t, current) {
   const result = validation(current.values);
   const filled = current.values.filter((v) => v !== '').length;
   const used = new Set(result.numbers.filter((n) => n !== null));
@@ -75,7 +83,9 @@ function refreshPreparation(el, state, you, t) {
 function renderPreparation(el, state, you, api, room) {
   const { t } = api;
   const current = ensureDraft(room);
-  const locked = you >= 0 && state.ready[you] && Array.isArray(state.board);
+  // Khi chưa có đối phương, app truyền you = -1 để khóa nước đi mạng.
+  // Random vẫn là thao tác cục bộ; chỉ khóa nó khi bản thân đã Ready.
+  const locked = Array.isArray(state.board) && (you < 0 || state.ready[you]);
   if (locked) {
     el.innerHTML = `<p class="hint">${t('bingo.waitReady')}</p>${boardHtml(state.board, [], new Set(), false, false, t('bingo.yourBoard'))}`;
     return;
@@ -93,11 +103,17 @@ function renderPreparation(el, state, you, api, room) {
       <p class="bingo-validation" data-bingo-validation></p>
       <div class="tools">
         <button class="small" data-act="clear" ${you < 0 ? 'disabled' : ''}>${t('bingo.clear')}</button>
+        <button type="button" class="small" data-act="random">${t('bingo.random')}</button>
         <button data-act="ready" disabled>${t('bingo.ready')}</button>
       </div>
     </div>`;
 
-  const redraw = () => refreshPreparation(el, state, you, t);
+  const updateInputs = () => {
+    el.querySelectorAll('[data-cell]').forEach((input, i) => {
+      input.value = current.values[i];
+    });
+  };
+  const redraw = () => refreshPreparation(el, state, you, t, current);
   el.querySelectorAll('[data-cell]').forEach((input) => {
     input.addEventListener('input', () => {
       clearTimeout(input.advanceTimer);
@@ -123,7 +139,13 @@ function renderPreparation(el, state, you, api, room) {
   });
   el.querySelector('[data-act="clear"]').onclick = () => {
     current.values.fill('');
-    el.querySelectorAll('[data-cell]').forEach((input) => (input.value = ''));
+    updateInputs();
+    redraw();
+  };
+  el.querySelector('[data-act="random"]').onclick = (event) => {
+    event.preventDefault();
+    current.values = shuffledBoard().map(String);
+    updateInputs();
     redraw();
   };
   el.querySelector('[data-act="ready"]').onclick = () => {
